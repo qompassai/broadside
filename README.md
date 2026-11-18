@@ -1,4 +1,7 @@
 # broadside
+
+mcp-name: ai.qompass/broadside
+
 [![crates.io](https://img.shields.io/crates/v/broadside-mcp.svg)](https://crates.io/crates/broadside-mcp)
 
 A small deterministic Rust MCP server that builds, verifies, and
