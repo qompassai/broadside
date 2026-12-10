@@ -19,7 +19,12 @@
 //!   process stay up, so a probe can continue with modern frames
 //! - unknown methods → `-32601` with the baseline's exact message;
 //!   only `server/discover`, `ping`, `tools/list`, `resources/list`,
-//!   `resources/read`, and `tools/call` frames are forwarded
+//!   `resources/read`, and `tools/call` frames are forwarded;
+//!   `resources/read` is shape-validated here (a missing or
+//!   non-string `uri` is refused at the guard with `-32602`,
+//!   `resources/read requires a uri` — the MCP Apps pilot's
+//!   enabling fix, so a malformed read never dies inside the
+//!   SDK's typed parser)
 //! - notifications (no `id`) are dropped silently, as before — but
 //!   unexecuted: the baseline ran notification-shaped calls, the
 //!   guard does not (itemized in the gate report)
@@ -31,9 +36,10 @@
 //! baseline's dispatch then answers `unknown tool`, as it did), a
 //! non-object `arguments` becomes `{}` (the baseline read no fields
 //! from a non-object arguments value — this is also exactly what a
-//! client encoding empty arguments as `[]` meets), and a
-//! missing/non-string resource `uri` becomes `""` (the baseline's
-//! read then answers `-32602 "unknown resource uri"`, as it did).
+//! client encoding empty arguments as `[]` meets). (Resource
+//! `uri` shape is the one exception, per the first bullet: the
+//! pre-Apps guard normalized a missing/non-string `uri` to `""`;
+//! the Apps guard refuses it at the door instead.)
 
 use std::sync::Arc;
 
@@ -52,6 +58,7 @@ const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
 const METHOD_NOT_FOUND: i32 = -32601;
+const INVALID_PARAMS: i32 = -32602;
 const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
 
 /// Stdout shared by the guard (its own error frames) and the pump
@@ -178,7 +185,10 @@ fn classify(line: &[u8]) -> Action {
         "server/discover" | "ping" | "tools/list" | "resources/list" => {
             Action::Forward(normalize_params(value))
         }
-        "resources/read" => Action::Forward(normalize_read(value)),
+        "resources/read" => match validate_read(&value) {
+            Ok(()) => Action::Forward(normalize_params(value)),
+            Err(message) => Action::Respond(error_frame(id, INVALID_PARAMS, message)),
+        },
         "tools/call" => Action::Forward(normalize_call(value)),
         _ => Action::Respond(error_frame(id, METHOD_NOT_FOUND, "method not found")),
     }
@@ -234,18 +244,18 @@ fn normalize_call(mut value: Value) -> Value {
     value
 }
 
-/// Reproduce the baseline's `resources/read` degradation: a
-/// missing or non-string `uri` becomes `""`, whose read the
-/// handler refuses with the baseline's `-32602`.
-fn normalize_read(mut value: Value) -> Value {
-    let params = params_map(&mut value);
-    match params.get("uri") {
-        Some(u) if u.is_string() => {}
-        _ => {
-            params.insert("uri".to_string(), Value::String(String::new()));
-        }
+/// Shape-check a `resources/read` frame (the MCP Apps pilot's
+/// guard shape): a missing/non-object `params`, or a `uri` that
+/// is missing, non-string, or empty, is refused at the guard
+/// with the baseline `-32602` and the message
+/// `resources/read requires a uri`. A well-shaped read is
+/// forwarded; the handler owns the unknown-URI refusal.
+fn validate_read(value: &Value) -> Result<(), &'static str> {
+    let params = value.get("params").filter(|p| p.is_object());
+    match params.and_then(|p| p.get("uri")).and_then(Value::as_str) {
+        Some(uri) if !uri.is_empty() => Ok(()),
+        _ => Err("resources/read requires a uri"),
     }
-    value
 }
 
 async fn write_frame(stdout: &SharedStdout, frame: &Value) {
@@ -493,14 +503,20 @@ mod tests {
     }
 
     #[test]
-    fn malformed_reads_normalize_to_empty_uri() {
-        match classify_str("{\"id\":1,\"method\":\"resources/read\"}") {
-            Action::Forward(f) => assert_eq!(f["params"]["uri"], ""),
-            other => panic!("expected forward, got {other:?}"),
-        }
-        match classify_str("{\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":7}}") {
-            Action::Forward(f) => assert_eq!(f["params"]["uri"], ""),
-            other => panic!("expected forward, got {other:?}"),
+    fn malformed_reads_are_refused_at_the_guard() {
+        for frame in [
+            "{\"id\":1,\"method\":\"resources/read\"}",
+            "{\"id\":2,\"method\":\"resources/read\",\"params\":{}}",
+            "{\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":7}}",
+            "{\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"\"}}",
+        ] {
+            match classify_str(frame) {
+                Action::Respond(f) => {
+                    assert_eq!(f["error"]["code"], INVALID_PARAMS);
+                    assert_eq!(f["error"]["message"], "resources/read requires a uri");
+                }
+                other => panic!("expected guard refusal for {frame}, got {other:?}"),
+            }
         }
     }
 

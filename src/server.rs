@@ -1,4 +1,5 @@
-//! The rmcp server: broadside's five tools and two resources.
+//! The rmcp server: broadside's five tools and its resources
+//! (two JSON resources plus the one MCP Apps surface, `app.rs`).
 //!
 //! Framing follows the fleet pattern (lupin/phaedrus WS2 shape):
 //! the era guard owns the stdio front door (see `guard.rs`), the
@@ -13,8 +14,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    InitializeResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ExtensionCapabilities,
+    Implementation, InitializeResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
     ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
     ResourceContents, ServerCapabilities, Tool,
 };
@@ -22,6 +23,7 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{Value, json};
 
+use crate::app;
 use crate::config::Config;
 use crate::deploy_live;
 use crate::pipeline;
@@ -66,13 +68,17 @@ fn tool_definitions() -> Vec<Tool> {
             let Value::Object(map) = schema else {
                 unreachable!("catalog schemas are objects");
             };
-            Tool::new(name, description, map)
+            let mut tool = Tool::new(name, description, map);
+            if name == "broadside_status" {
+                tool.meta = Some(app::tool_ui_meta());
+            }
+            tool
         })
         .collect()
 }
 
 fn resource_definitions() -> Vec<Resource> {
-    [
+    let mut resources: Vec<Resource> = [
         ("broadside://receipts", "Receipt log (broadside.receipt v1)"),
         (
             "broadside://status",
@@ -81,7 +87,9 @@ fn resource_definitions() -> Vec<Resource> {
     ]
     .into_iter()
     .map(|(uri, name)| Resource::new(uri, name).with_mime_type("application/json"))
-    .collect()
+    .collect();
+    resources.push(app::receipt_log_resource());
+    resources
 }
 
 fn text_result(value: &Value, is_error: bool) -> CallToolResult {
@@ -142,6 +150,17 @@ fn call_tool(cfg: &Config, name: &str, args: &Value) -> CallToolResult {
 }
 
 fn read_resource(cfg: &Config, uri: &str) -> Result<ReadResourceResult, ErrorData> {
+    if uri == app::RECEIPT_LOG_URI {
+        let html = app::render_receipt_log(cfg).map_err(|e| ErrorData::internal_error(e, None))?;
+        return Ok(ReadResourceResult::new(vec![
+            ResourceContents::TextResourceContents {
+                uri: uri.to_string(),
+                mime_type: Some(app::APP_MIME_TYPE.to_string()),
+                text: html,
+                meta: Some(app::resource_ui_meta()),
+            },
+        ]));
+    }
     let text = match uri {
         "broadside://receipts" => {
             let path = cfg.receipts().path().to_path_buf();
@@ -151,7 +170,12 @@ fn read_resource(cfg: &Config, uri: &str) -> Result<ReadResourceResult, ErrorDat
             Ok(status) => status.to_string(),
             Err(e) => return Err(ErrorData::internal_error(e, None)),
         },
-        _ => return Err(ErrorData::invalid_params("unknown resource uri", None)),
+        _ => {
+            return Err(ErrorData::invalid_params(
+                format!("unknown resource: {uri}"),
+                None,
+            ));
+        }
     };
     Ok(ReadResourceResult::new(vec![
         ResourceContents::TextResourceContents {
@@ -180,10 +204,14 @@ impl ServerHandler for BroadsideServer {
         server_info.version = env!("CARGO_PKG_VERSION").to_string();
         let mut info = InitializeResult::default();
         info.protocol_version = ProtocolVersion::V_2026_07_28;
-        info.capabilities = ServerCapabilities::builder()
+        let mut capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
             .build();
+        let mut extensions = ExtensionCapabilities::new();
+        extensions.insert(app::UI_EXTENSION_ID.to_string(), app::extension_settings());
+        capabilities.extensions = Some(extensions);
+        info.capabilities = capabilities;
         info.server_info = server_info;
         info
     }
