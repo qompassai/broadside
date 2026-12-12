@@ -17,7 +17,7 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ExtensionCapabilities,
     Implementation, InitializeResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
     ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ServerCapabilities, Tool,
+    ResourceContents, ServerCapabilities, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
@@ -28,22 +28,48 @@ use crate::config::Config;
 use crate::deploy_live;
 use crate::pipeline;
 
+/// rmcp tool annotations (fleet §1, Owner ruling 2026-12-12): every
+/// tool carries a title and all four hints, classified from the
+/// handler's actual behaviour.
+fn annotations(
+    title: &str,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+) -> ToolAnnotations {
+    ToolAnnotations::from_raw(
+        Some(title.to_owned()),
+        Some(read_only),
+        Some(destructive),
+        Some(idempotent),
+        Some(open_world),
+    )
+}
+
 fn tool_definitions() -> Vec<Tool> {
-    let specs: Vec<(&str, &str, Value)> = vec![
+    let specs: Vec<(&str, &str, Value, ToolAnnotations)> = vec![
         (
             "broadside_status",
             "Read-only status: site tree git state, current dist hash, receipt-chain summary, latest build/verify/deploy/live_check receipts, key-record and honeypot-manifest state. Reads receipts; never guesses.",
             json!({"type": "object", "properties": {}}),
+            annotations("Broadside status", true, false, true, false),
         ),
         (
             "broadside_live_check",
             "Read-only check of the live site against the deployed manifest: key routes, the JWKS document vs the signed key record, and the H1 canary-log read-back from the host access log. Appends a live_check receipt; drift and canary hits are findings, never silently absorbed.",
             json!({"type": "object", "properties": {}}),
+            // Not read-only despite the description's wording: the
+            // handler appends a live_check receipt, and it fetches
+            // the live site over the network (open world).
+            annotations("Live site check", false, false, false, true),
         ),
         (
             "broadside_build",
             "Build qompass.ai deterministically: cargo leptos build --release, prerender, JWKS placement from the signed key record, canary injection (manifest signature verified before injection), dist manifest. Appends a build receipt; missing signed records fail the build's gates closed.",
             json!({"type": "object", "properties": {}}),
+            // Rebuilds/replaces the dist tree and appends a receipt.
+            annotations("Build site", false, true, false, false),
         ),
         (
             "broadside_verify",
@@ -51,6 +77,9 @@ fn tool_definitions() -> Vec<Tool> {
             json!({"type": "object", "properties": {
                 "dist_hash": {"type": "string", "description": "Optional expected dist tree hash; verify fails if the recomputed hash differs."}
             }}),
+            // Appends a verify receipt (additive write) and citation
+            // verification fetches external sources over the network.
+            annotations("Verify dist", false, false, false, true),
         ),
         (
             "broadside_deploy",
@@ -60,15 +89,19 @@ fn tool_definitions() -> Vec<Tool> {
                 "confirm": {"type": "boolean", "description": "Must be true: per-call confirmation that this exact hash may ship to the configured target."},
                 "dry_run": {"type": "boolean", "description": "When true, rsync runs with --dry-run and no read-back is attempted."}
             }, "required": ["dist_hash", "confirm"]}),
+            // rsync replaces the live site on the remote target and
+            // appends a deploy receipt.
+            annotations("Deploy dist", false, true, false, true),
         ),
     ];
     specs
         .into_iter()
-        .map(|(name, description, schema)| {
+        .map(|(name, description, schema, annotations)| {
             let Value::Object(map) = schema else {
                 unreachable!("catalog schemas are objects");
             };
             let mut tool = Tool::new(name, description, map);
+            tool.annotations = Some(annotations);
             if name == "broadside_status" {
                 tool.meta = Some(app::tool_ui_meta());
             }
@@ -298,6 +331,30 @@ mod tests {
         for tool in &tools {
             // Every schema is a JSON object (never null properties).
             assert!(tool.input_schema.get("type").is_some());
+        }
+    }
+
+    #[test]
+    fn every_tool_carries_full_annotations() {
+        // Fleet §1 (2026-12-12): title + all four hints on every tool.
+        for tool in &tool_definitions() {
+            let value = serde_json::to_value(tool).expect("tool serializes");
+            let ann = value
+                .get("annotations")
+                .unwrap_or_else(|| panic!("{} has no annotations", tool.name));
+            for field in [
+                "title",
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(
+                    ann.get(field).is_some_and(|v| !v.is_null()),
+                    "{} annotations missing {field}",
+                    tool.name
+                );
+            }
         }
     }
 
