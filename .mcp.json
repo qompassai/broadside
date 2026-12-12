@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "broadside": {
+      "command": "/opt/broadside/bin/broadside-mcp",
+      "args": []
+    }
+  }
+}
