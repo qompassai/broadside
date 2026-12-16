@@ -1,9 +1,13 @@
 //! Server configuration: where the site tree lives, where
 //! broadside keeps its state (receipt log, source registry), and
-//! the deploy coordinates. Every value comes from the CLI or the
-//! environment; defaults are the estate's real coordinates, named
-//! in one place so a staging run overrides them explicitly —
-//! never silently.
+//! the deploy coordinates. Precedence: CLI flags > BROADSIDE_*
+//! environment > the XDG config file
+//! ($XDG_CONFIG_HOME/broadside/broadside.toml, else
+//! ~/.config/broadside/broadside.toml) > compiled-in defaults.
+//! Defaults are the estate's real coordinates, named in one
+//! place so a staging run overrides them explicitly — never
+//! silently. The ssh_key value is a PATH only; key material
+//! never enters the config file.
 
 use std::path::PathBuf;
 
@@ -62,25 +66,87 @@ fn home() -> PathBuf {
         .unwrap_or_default()
 }
 
-/// Defaults overlaid by BROADSIDE_* environment variables; the CLI
-/// parser in main.rs overlays flags on top of this.
+/// The XDG config file's recognised keys. Unknown keys are
+/// refused (a typo must not silently drop a setting).
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    site_root: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    base_url: Option<String>,
+    deploy_target: Option<String>,
+    ssh_key: Option<PathBuf>,
+    canary_signer_pubkey: Option<String>,
+}
+
+/// Where the config file lives:
+/// `$XDG_CONFIG_HOME/broadside/broadside.toml`, else
+/// `~/.config/broadside/broadside.toml`.
+fn config_path() -> Option<PathBuf> {
+    let base = match std::env::var("XDG_CONFIG_HOME") {
+        Ok(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => home().join(".config"),
+    };
+    Some(base.join("broadside").join("broadside.toml"))
+}
+
+/// Load the config file when one exists. A missing file is not
+/// an error; a malformed file is.
+fn load_file_config() -> Result<FileConfig, String> {
+    let Some(path) = config_path() else {
+        return Ok(FileConfig::default());
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(FileConfig::default());
+        }
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    toml::from_str(&text).map_err(|e| format!("cannot parse {}: {e}", path.display()))
+}
+
+/// Compiled defaults, overlaid by the config file, then by
+/// BROADSIDE_* environment variables; the CLI parser in main.rs
+/// overlays flags on top of this.
 pub fn from_env() -> Config {
+    match try_from_env() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("broadside: config: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+pub fn try_from_env() -> Result<Config, String> {
+    let file = load_file_config()?;
     let env_path = |name: &str| std::env::var_os(name).map(PathBuf::from);
-    Config {
+    Ok(Config {
         site_root: env_path("BROADSIDE_SITE_ROOT")
+            .or(file.site_root)
             .unwrap_or_else(|| home().join("qompass-site-package-wt")),
         state_dir: env_path("BROADSIDE_STATE_DIR")
+            .or(file.state_dir)
             .unwrap_or_else(|| home().join(".local").join("share").join("broadside")),
         base_url: std::env::var("BROADSIDE_BASE_URL")
-            .unwrap_or_else(|_| "https://qompass.ai".to_string()),
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or(file.base_url)
+            .unwrap_or_else(|| "https://qompass.ai".to_string()),
         deploy_target: std::env::var("BROADSIDE_DEPLOY_TARGET")
-            .unwrap_or_else(|_| PROD_TARGET.to_string()),
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or(file.deploy_target)
+            .unwrap_or_else(|| PROD_TARGET.to_string()),
         ssh_key: env_path("BROADSIDE_SSH_KEY")
+            .or(file.ssh_key)
             .unwrap_or_else(|| home().join(".ssh").join("oci_qompass_ed25519")),
         canary_signer_pubkey: std::env::var("BROADSIDE_CANARY_SIGNER_PUBKEY")
             .ok()
-            .filter(|s| !s.trim().is_empty()),
-    }
+            .filter(|s| !s.trim().is_empty())
+            .or(file.canary_signer_pubkey),
+    })
 }
 
 #[cfg(test)]
@@ -100,5 +166,16 @@ mod tests {
         cfg.deploy_target = "ubuntu@137.131.28.242:/var/www/evil/".to_string();
         assert!(!cfg.target_is_production());
         assert!(!cfg.target_is_local());
+    }
+
+    #[test]
+    fn file_config_parses_and_refuses_unknown_keys() {
+        let cfg: FileConfig = toml::from_str(
+            "site_root = \"/tmp/site\"\nbase_url = \"https://example.invalid\"\n",
+        )
+        .expect("parse");
+        assert_eq!(cfg.site_root, Some(PathBuf::from("/tmp/site")));
+        assert_eq!(cfg.base_url.as_deref(), Some("https://example.invalid"));
+        assert!(toml::from_str::<FileConfig>("bogus = 1\n").is_err());
     }
 }
